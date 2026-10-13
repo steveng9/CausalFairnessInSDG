@@ -1,0 +1,1064 @@
+diff --git a/README.md b/README.md
+index ac90dd7..546f13c 100644
+--- a/README.md
++++ b/README.md
+@@ -185,9 +185,53 @@ installed) `decaf-synthetic-data`/`torch`/`pytorch-lightning`:
+ ```
+ source <conda-base>/bin/activate sdg
+ pip install -e '.[dev,decaf]'   # decaf extra optional; pulls in torch + pytorch-lightning
++pip install --no-deps folktables  # only for the ACS datasets (data/acs.py)
+ pytest tests/ -m "not slow"     # excludes DECAF's real-GAN-training tests
+ ```
+ 
++## Datasets
++
++| Name | Source | Rows × attributes | Loader |
++|---|---|---|---|
++| `adult`, `compas` | UCI Adult, ProPublica COMPAS (downloaded on first use) | 45k × 14, 6k × 8 | `data/datasets.py` |
++| `snake`, `sbo` | CPS extract, NIST Survey of Business Owners (external files; set `$SNAKE_PATH` / `$SBO_PATH`) | 50k × 15, 50k × 25 | `data/datasets.py` |
++| `acsincome_ca`, `acsincome_tx` | ACS PUMS 2018 via `folktables` (Ding et al. 2021), downloaded on first use | 50k × 12 | `data/acs.py` |
++| `acspubcov_ca`, `acspubcov_tx` | same PUMS files, folktables' ACSPublicCoverage task | 50k × 20 | `data/acs.py` |
++| `cdc_diabetes` | CDC Diabetes Health Indicators (UCI id 891), downloaded on first use | 50k × 22 | `data/cdc_diabetes.py` |
++
++Every loader returns `(df, domain, roles)` under one contract, checked by
++`data/_encoding.py::validate_encoding`: integer columns on contiguous codes `0..k-1`, and
++a `domain` that says exactly `k`. The ACS loader also writes a codebook (code → label for
++every column, plus row counts and file hashes) next to its cached table in
++`data/processed/`.
++
++**Adding a dataset** means registering it in four places; `tests/test_dataset_registry.py`
++fails with the name of whichever is missing:
++
++1. a loader in `data/` and an entry in `datasets.DATASETS`;
++2. a causal DAG in `data/causal_graphs.py::CAUSAL_GRAPHS`;
++3. role splits in `scripts/run_experiments.py::ROLE_CONFIGS` (and `DECAF_SETTINGS`);
++4. training settings for the torch backbones: list the name in
++   `sdg/base.py::UNTUNED_DATASETS` to run on SNAKE's settings until an epoch sweep has
++   been run, then give it its own entries in `sdg/decaf_variants.py`.
++
++## Running a sweep
++
++`scripts/sweep.py` runs a declared grid as independent shards, one per
++(dataset, method, seed), each with its own SQLite file, log, and saved synthetic tables
++under `sweeps/<batch>/`:
++
++```
++python scripts/sweep.py init   --batch my-sweep --datasets acsincome_ca,sbo --methods mst,privbayes,privsyn
++python scripts/sweep.py run    --batch my-sweep --workers 12 --cpus 32-47   # add --gpu N for torch methods
++python scripts/sweep.py status --batch my-sweep
++python scripts/merge_sweep_dbs.py sweeps/my-sweep/db -o report/data/my-sweep.csv
++```
++
++`run` resumes: finished shards are skipped, and a second `run` on the same batch (more
++cores, or a GPU) picks up only shards no other scheduler holds. To extend a sweep, add
++datasets, methods or seeds to `sweeps/<batch>/sweep.json` and `run` again.
++
+ ## Status
+ 
+ Core SDG methods (MST, PrivBayes, AIM, PrivSyn, DECAF) and all four fairness mechanisms
+diff --git a/manuscript/make_figs.py b/manuscript/make_figs.py
+index 31f3ad7..82312b7 100644
+--- a/manuscript/make_figs.py
++++ b/manuscript/make_figs.py
+@@ -184,8 +184,8 @@ NCOL={'S':'#f6d9cc','A':'#d6ead9','Z':'#eceae4','Y':'#d3e2f7'}
+ NEC={'S':ORANGE,'A':AQUA,'Z':MUT,'Y':BLUE}
+ RED='#cf2f2f'
+ fig,axes=plt.subplots(1,3,figsize=(5.5,1.42))
+-for ax,mech in zip(axes,['FTU','DemPar','CF']):
+-    ax.set_xlim(-0.02,1.16); ax.set_ylim(-0.10,1.10); ax.axis('off')
++for ax,mech in zip(axes,['FTU','CF','DemPar']):
++    ax.set_xlim(-0.20,1.16); ax.set_ylim(-0.10,1.10); ax.axis('off')
+     for u,v in EDGES:
+         cut=(u,v) in CUTS[mech]
+         x0,y0=NODES[u]; x1,y1=NODES[v]
+@@ -203,6 +203,6 @@ for ax,mech in zip(axes,['FTU','DemPar','CF']):
+                                 lw=0.8,zorder=3))
+         ax.text(x,y,n,ha='center',va='center',fontsize=7.0,color=INK,zorder=4)
+     ax.set_title(f'\\textbf{{{mech}}}' if False else mech,fontsize=7.6,color=INK,pad=1.5)
+-    ax.text(0.5,-0.085,SUB[mech],ha='center',fontsize=6.2,color=INK2)
++    ax.text(0.48,-0.085,SUB[mech],ha='center',fontsize=6.2,color=INK2)
+ fig.savefig(f'{OUT}/pruning.pdf'); plt.close(fig)
+ print('wrote figs/pruning.pdf')
+diff --git a/scripts/report_results.py b/scripts/report_results.py
+index 1691b23..d3362db 100644
+--- a/scripts/report_results.py
++++ b/scripts/report_results.py
+@@ -200,18 +200,23 @@ def build_markdown(df: pd.DataFrame, batch: Optional[str]) -> str:
+     # several trials per cell, ranking raw runs would just surface whichever
+     # seed happened to land lowest, which is exactly the cherry-pick the extra
+     # trials were added to eliminate.
+-    scored = ok.dropna(subset=["fairness_gap", "downstream_accuracy_mlp"])
++    # A shard in which every run collapsed to a single outcome class (the
++    # DP-GAN backbones do this on COMPAS) has no classifier-based columns at
++    # all, so ask for the ones that are actually present.
++    rank_cols = [c for c in ("fairness_gap", "downstream_accuracy_mlp") if c in ok.columns]
++    scored = ok.dropna(subset=rank_cols) if rank_cols else ok.iloc[0:0]
+     if not scored.empty:
+         cell_keys = [
+             "dataset", "role_config", "sdg_method", "fairness_mechanism", "epsilon",
+         ]
+         cells = _agg(
+             scored, cell_keys,
+-            ["fairness_gap", "cond_fairness_gap", "tvd_1way",
+-             "downstream_accuracy_mlp"],
++            [c for c in ("fairness_gap", "cond_fairness_gap", "tvd_1way",
++                         "downstream_accuracy_mlp") if c in scored.columns],
+         ).reset_index()
++        sort_cols = [c for c in ("fairness_gap", "downstream_accuracy_mlp") if c in cells.columns]
+         best = cells.sort_values(
+-            ["fairness_gap", "downstream_accuracy_mlp"], ascending=[True, False]
++            sort_cols, ascending=[True, False][: len(sort_cols)]
+         ).head(20)
+         acc_floor = cells["downstream_accuracy_mlp"].quantile(0.5)
+         useful = cells[cells["downstream_accuracy_mlp"] >= acc_floor].sort_values(
+diff --git a/scripts/run_experiments.py b/scripts/run_experiments.py
+index 3e52792..05c5928 100644
+--- a/scripts/run_experiments.py
++++ b/scripts/run_experiments.py
+@@ -42,6 +42,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
+ sys.path.insert(0, str(REPO_ROOT / "scripts"))
+ 
+ from causal_fairness_sdg.experiments import db  # noqa: E402
++from causal_fairness_sdg.sdg.base import borrow_untuned_settings  # noqa: E402
+ from causal_fairness_sdg.experiments.runner import (  # noqa: E402
+     EVAL_REFERENCE_BOTH,
+     SDG_METHODS,
+@@ -107,6 +108,8 @@ DECAF_SETTINGS = {
+     "snake": {"max_epochs": 30, "output_activation": "sigmoid"},
+     "sbo": {"max_epochs": 30, "output_activation": "sigmoid"},
+ }
++# Datasets not tuned yet run on SNAKE's entry -- see `sdg.base.UNTUNED_DATASETS`.
++borrow_untuned_settings(DECAF_SETTINGS)
+ 
+ # Protected/admissible role splits. The first entry for each dataset is the
+ # PreFair Table 1 split (comparable to published numbers); the others vary
+@@ -115,7 +118,74 @@ DECAF_SETTINGS = {
+ # narrow admissible set should make CF behave much more like DP.
+ RoleConfig = Tuple[str, Sequence[str], Sequence[str]]
+ 
++# ACSIncome's three splits mirror Adult's and SNAKE's one for one, so the same
++# role config can be compared across all the income datasets. Shared by every
++# state: the split is a statement about the attributes, not the population.
++ACSINCOME_ROLE_CONFIGS: List[RoleConfig] = [
++    (
++        "prefair_like",
++        ["SEX", "RAC1P", "HISP", "WAOB"],
++        ["SCHL", "OCCP", "COW", "WKHP"],
++    ),
++    ("sex_only_broad_adm", ["SEX"], ["SCHL", "OCCP", "COW", "WKHP"]),
++    # Occupation and class of worker removed from the admissible set, as in
++    # SNAKE's narrow split: occupational sorting is itself a channel of the gap.
++    ("sex_race_narrow_adm", ["SEX", "RAC1P", "HISP"], ["SCHL", "WKHP"]),
++]
++
++# ACSPublicCoverage: what counts as admissible is close to a statutory
++# question here, since public programmes are written in terms of income,
++# employment, disability, age and pregnancy.
++ACSPUBCOV_ROLE_CONFIGS: List[RoleConfig] = [
++    # Demographics protected; the statutory eligibility categories admissible.
++    (
++        "eligibility_adm",
++        ["SEX", "RAC1P", "HISP", "NATIVITY"],
++        ["PINCP", "ESR", "DIS", "AGEP", "FER"],
++    ),
++    # Race and ethnicity alone, with citizenship (itself an eligibility rule,
++    # and the main channel from nativity), marital status and schooling also
++    # admissible -- the most permissive reading.
++    (
++        "race_only_broad_adm",
++        ["RAC1P", "HISP"],
++        ["PINCP", "ESR", "DIS", "AGEP", "FER", "CIT", "MAR", "SCHL"],
++    ),
++    # Disability moved from admissible to protected: it is both a protected
++    # class and an eligibility criterion, and this is the split where the two
++    # readings collide. Only income and age remain admissible.
++    (
++        "disability_protected_narrow_adm",
++        ["SEX", "RAC1P", "HISP", "DIS"],
++        ["PINCP", "AGEP"],
++    ),
++]
++
+ ROLE_CONFIGS: Dict[str, List[RoleConfig]] = {
++    "acsincome_ca": ACSINCOME_ROLE_CONFIGS,
++    "acsincome_tx": ACSINCOME_ROLE_CONFIGS,
++    "acspubcov_ca": ACSPUBCOV_ROLE_CONFIGS,
++    "acspubcov_tx": ACSPUBCOV_ROLE_CONFIGS,
++    "cdc_diabetes": [
++        # Sex and socioeconomic status protected; the clinical risk factors a
++        # screening guideline names, and age, admissible.
++        (
++            "ses_clinical_adm",
++            ["Sex", "Income", "Education"],
++            ["Age", "BMI", "HighBP", "HighChol", "HeartDiseaseorAttack", "Stroke"],
++        ),
++        # Sex alone, with health behaviours and self-rated health admissible too.
++        (
++            "sex_only_broad_adm",
++            ["Sex"],
++            ["Age", "BMI", "HighBP", "HighChol", "HeartDiseaseorAttack", "Stroke",
++             "PhysActivity", "Smoker", "Fruits", "Veggies", "HvyAlcoholConsump",
++             "GenHlth", "DiffWalk"],
++        ),
++        # Strict reading: blood pressure, cholesterol and heart disease are
++        # themselves socially patterned, so only age and BMI stay admissible.
++        ("ses_narrow_adm", ["Sex", "Income", "Education"], ["Age", "BMI"]),
++    ],
+     "adult": [
+         (
+             "prefair",
+@@ -230,6 +300,40 @@ def _apply_device(device: str) -> None:
+         DECAF_SETTINGS_DEVICE.update(accelerator="gpu", devices=[index])
+ 
+ 
++def _apply_overrides(overrides: Dict[str, object], datasets: Sequence[str]) -> None:
++    """Force training settings (e.g. `max_epochs`) for every torch method, for
++    tuning sweeps. Goes through the same two channels as `_apply_device`, so
++    `_training_settings` records the overridden values on every row."""
++    for name in (*GAN_BACKBONE_METHODS, *DIFFUSION_BACKBONE_METHODS):
++        method = SDG_METHODS.get(name)
++        if method is not None:
++            method.overrides.update(overrides)
++    for dataset in datasets:
++        DECAF_SETTINGS[dataset].update(overrides)
++
++
++def _parse_overrides(pairs: Sequence[str]) -> Dict[str, object]:
++    overrides: Dict[str, object] = {}
++    for pair in pairs:
++        key, _, raw = pair.partition("=")
++        try:
++            overrides[key] = json.loads(raw)
++        except ValueError:
++            overrides[key] = raw
++    return overrides
++
++
++def filter_only(configs: List[RunConfig], only: Optional[str]) -> List[RunConfig]:
++    """Keep configs whose '<dataset>/<role_config>/<method>/<mechanism>' label
++    contains `only`."""
++    if not only:
++        return configs
++    return [
++        c for c in configs
++        if only in f"{c.dataset}/{c.role_config}/{c.sdg_method}/{c.fairness_mechanism}"
++    ]
++
++
+ #: Device knobs merged into every `decaf` row's provenance, empty on CPU.
+ DECAF_SETTINGS_DEVICE: Dict[str, object] = {}
+ 
+@@ -259,6 +363,9 @@ def build_configs(
+     seeds: Sequence[int] = SEEDS,
+     methods: Sequence[str] = tuple(DEFAULT_METHODS),
+     datasets: Sequence[str] = tuple(DEFAULT_DATASETS),
++    epsilons: Sequence[float] = tuple(EPSILONS),
++    classifier: str = "mlp",
++    synth_dir: Optional[str] = None,
+ ) -> List[RunConfig]:
+     """Ordered so that (a) COMPAS -- the fast dataset -- finishes completely
+     first, giving a full readable result set early, and (b) every GAN-backed
+@@ -292,9 +399,11 @@ def build_configs(
+                 protected=protected,
+                 admissible=admissible,
+                 eval_reference=EVAL_REFERENCE_BOTH,
+-                extra_params={"batch": batch},
++                classifier=classifier,
++                synth_dir=synth_dir,
++                extra_params={"batch": batch, "classifier": classifier},
+             )
+-            for epsilon in EPSILONS:
++            for epsilon in epsilons:
+                 for method in marginal:
+                     for mechanism in MECHANISMS:
+                         for seed in seeds:
+@@ -314,15 +423,18 @@ def build_configs(
+             private = SDG_METHODS[method].is_private
+             # Non-private backbones ignore epsilon entirely, so sweeping it
+             # would just re-run an identical configuration three times.
+-            epsilons = EPSILONS if private else [float("nan")]
++            gan_epsilons = list(epsilons) if private else [float("nan")]
+             # Record the *effective* training settings on every GAN row. Without
+             # this a row cannot be attributed to an epoch count, and epoch count
+             # is exactly what the 4.3b sweep showed to be outcome-determining --
+             # the original `gan-backbones-2026-07-30` rows carry no trace of the
+             # 20/30/60/100/200 epochs that produced them.
+-            extra = {"batch": batch, **_training_settings(method, dataset)}
++            extra = {
++                "batch": batch, "classifier": classifier,
++                **_training_settings(method, dataset),
++            }
+             for seed in seeds:
+-                for epsilon in epsilons:
++                for epsilon in gan_epsilons:
+                     for role_name, protected, admissible in roles_for_dataset:
+                         for mechanism in MECHANISMS:
+                             configs.append(
+@@ -340,6 +452,8 @@ def build_configs(
+                                     # epsilon/delta for those.
+                                     epsilon=epsilon,
+                                     seed=seed,
++                                    classifier=classifier,
++                                    synth_dir=synth_dir,
+                                 )
+                             )
+     return configs
+@@ -415,6 +529,34 @@ def main() -> int:
+              "once per seed instead of once per (dataset, method). Off by "
+              "default so existing batches keep their original run order.",
+     )
++    parser.add_argument(
++        "--epsilons", default=",".join(str(e) for e in EPSILONS),
++        help="comma-separated privacy budgets for the private methods. "
++             "Non-private backbones ignore it and run once regardless.",
++    )
++    parser.add_argument(
++        "--classifier", default="mlp", choices=["mlp", "rf", "lr"],
++        help="downstream model the fairness gaps are measured on. Accuracy, "
++             "AUC and macro-F1 are recorded for all three either way; this "
++             "picks which one's predictions the parity gap is computed from.",
++    )
++    parser.add_argument(
++        "--synth-dir", default=None,
++        help="directory to write each run's synthetic table to, as "
++             "run_<run_id>.parquet. Off by default; set it so a metric added "
++             "later can be computed without regenerating the sweep.",
++    )
++    parser.add_argument(
++        "--set", action="append", default=[], metavar="KEY=VALUE", dest="overrides",
++        help="override a training setting of the torch methods selected by "
++             "--methods, e.g. --set max_epochs=100. Repeatable. For tuning "
++             "sweeps; the value in force is recorded on every row.",
++    )
++    parser.add_argument(
++        "--no-report", action="store_true",
++        help="skip the per-run markdown report. For shards of a sharded sweep, "
++             "whose results are read from the merged databases instead.",
++    )
+     parser.add_argument("--dry-run", action="store_true")
+     parser.add_argument("--results-dir", default=str(REPO_ROOT / "results"))
+     parser.add_argument("--db-path", default=str(db.DEFAULT_DB_PATH))
+@@ -445,17 +587,20 @@ def main() -> int:
+         parser.error(
+             f"unknown dataset(s) {unknown_ds}; available: {sorted(ROLE_CONFIGS)}"
+         )
+-    configs = build_configs(args.batch, seeds, methods, datasets)
++    if args.overrides:
++        # Before build_configs, for the same reason as the device above.
++        _apply_overrides(_parse_overrides(args.overrides), datasets)
++    epsilons = [float(e) for e in args.epsilons.split(",") if e.strip() != ""]
++    configs = build_configs(
++        args.batch, seeds, methods, datasets,
++        epsilons=epsilons, classifier=args.classifier, synth_dir=args.synth_dir,
++    )
+     if args.breadth_first:
+         # Stable sort: within a seed, the original (dataset, method, role,
+         # mechanism) ordering -- and therefore train-cache locality -- is
+         # preserved; only the seed grouping moves to the outermost position.
+         configs.sort(key=lambda c: c.seed)
+-    if args.only:
+-        configs = [
+-            c for c in configs
+-            if args.only in f"{c.dataset}/{c.role_config}/{c.sdg_method}/{c.fairness_mechanism}"
+-        ]
++    configs = filter_only(configs, args.only)
+     results_dir = Path(args.results_dir)
+     results_dir.mkdir(parents=True, exist_ok=True)
+ 
+@@ -501,15 +646,20 @@ def main() -> int:
+         print(f"[{i}/{len(todo)}] {label} -> {status} "
+               f"({time.time() - t0:.0f}s; elapsed {elapsed / 60:.0f}m; "
+               f"eta {rate * (len(todo) - i) / 60:.0f}m)", flush=True)
+-        try:
+-            write_report(conn, args.batch, results_dir)
+-        except Exception as exc:  # noqa: BLE001 - never let reporting kill the sweep
+-            print(f"  [report] skipped: {exc}", flush=True)
++        if not args.no_report:
++            try:
++                write_report(conn, args.batch, results_dir)
++            except Exception as exc:  # noqa: BLE001 - never let reporting kill the sweep
++                print(f"  [report] skipped: {exc}", flush=True)
+ 
+     print(f"\nFinished batch {args.batch}: {n_ok} ok, {n_failed} failed, "
+           f"{(time.time() - started) / 60:.0f} minutes total.", flush=True)
+-    write_report(conn, args.batch, results_dir)
+-    print(f"Report written to {results_dir}", flush=True)
++    if not args.no_report:
++        try:
++            write_report(conn, args.batch, results_dir)
++            print(f"Report written to {results_dir}", flush=True)
++        except Exception as exc:  # noqa: BLE001 - the runs are in the DB either way
++            print(f"[report] final report skipped: {exc}", flush=True)
+     conn.close()
+     return 0
+ 
+diff --git a/src/causal_fairness_sdg/data/causal_graphs.py b/src/causal_fairness_sdg/data/causal_graphs.py
+index 5e3786d..33577b3 100644
+--- a/src/causal_fairness_sdg/data/causal_graphs.py
++++ b/src/causal_fairness_sdg/data/causal_graphs.py
+@@ -226,11 +226,248 @@ SBO_DAG: List[Edge] = [
+     ("RACE1", "high_receipts"),
+ ]
+ 
++# ACSIncome (`data/acs.py`): the same status-attainment chain as SNAKE, on the
++# attributes folktables keeps. Ascribed characteristics (sex, race, Hispanic
++# origin, world area of birth, age) are roots; they shape schooling, schooling
++# and the ascribed characteristics sort people into occupations, occupation
++# fixes class of worker and hours, and all of those set earnings. Household
++# position (`MAR`, `RELP`) is the parallel family path, entering earnings both
++# directly and through hours. Direct `SEX`/`RAC1P`/`HISP` -> outcome edges are
++# the residual gap the mediated paths do not explain, as in the other graphs,
++# and are what FTU is allowed to cut. `WAOB` has no direct edge: nativity is
++# taken to act through schooling and occupational sorting only.
++#
++# One graph for every state on purpose -- whether a graph specified once
++# transfers across populations is one of the things the two states test.
++ACSINCOME_DAG: List[Edge] = [
++    ("SEX", "SCHL"),
++    ("RAC1P", "SCHL"),
++    ("HISP", "SCHL"),
++    ("WAOB", "SCHL"),
++    ("AGEP", "SCHL"),
++    ("AGEP", "MAR"),
++    ("SEX", "MAR"),
++    ("RAC1P", "MAR"),
++    ("HISP", "MAR"),
++    ("MAR", "RELP"),
++    ("AGEP", "RELP"),
++    ("SEX", "RELP"),
++    ("SCHL", "OCCP"),
++    ("SEX", "OCCP"),
++    ("RAC1P", "OCCP"),
++    ("HISP", "OCCP"),
++    ("WAOB", "OCCP"),
++    ("OCCP", "COW"),
++    ("SCHL", "COW"),
++    ("OCCP", "WKHP"),
++    ("COW", "WKHP"),
++    ("SEX", "WKHP"),
++    ("MAR", "WKHP"),
++    ("AGEP", "WKHP"),
++    ("SCHL", "high_income"),
++    ("OCCP", "high_income"),
++    ("COW", "high_income"),
++    ("WKHP", "high_income"),
++    ("MAR", "high_income"),
++    ("RELP", "high_income"),
++    ("AGEP", "high_income"),
++    ("SEX", "high_income"),
++    ("RAC1P", "high_income"),
++    ("HISP", "high_income"),
++]
++
++# ACSPublicCoverage (`data/acs.py`): 20 nodes. Demographics (age, sex, race,
++# Hispanic origin, nativity) are roots. Nativity fixes citizenship; age drives
++# the three functional difficulties, which define the overall disability flag
++# (`DIS` is the survey's own "any difficulty" recode). Schooling, marriage,
++# military service, a recent birth and migration follow from demographics;
++# employment status follows from all of those; income from employment and
++# schooling. Coverage then depends on the things programmes are written in
++# terms of -- income, employment, disability, age, a recent birth,
++# citizenship, veteran status, and (for minors) the parents' employment --
++# plus direct `SEX`/`RAC1P`/`HISP` edges for the residual gap, as elsewhere.
++# `NATIVITY` has no direct edge: it reaches coverage through citizenship.
++ACSPUBCOV_DAG: List[Edge] = [
++    ("RAC1P", "ANC"),
++    ("HISP", "ANC"),
++    ("NATIVITY", "ANC"),
++    ("NATIVITY", "CIT"),
++    ("AGEP", "CIT"),
++    ("HISP", "CIT"),
++    ("AGEP", "DEAR"),
++    ("AGEP", "DEYE"),
++    ("AGEP", "DREM"),
++    ("SEX", "DREM"),
++    ("DEAR", "DIS"),
++    ("DEYE", "DIS"),
++    ("DREM", "DIS"),
++    ("AGEP", "DIS"),
++    ("AGEP", "SCHL"),
++    ("SEX", "SCHL"),
++    ("RAC1P", "SCHL"),
++    ("HISP", "SCHL"),
++    ("NATIVITY", "SCHL"),
++    ("DREM", "SCHL"),
++    ("AGEP", "MAR"),
++    ("SEX", "MAR"),
++    ("RAC1P", "MAR"),
++    ("HISP", "MAR"),
++    ("AGEP", "ESP"),
++    ("MAR", "ESP"),
++    ("AGEP", "MIL"),
++    ("SEX", "MIL"),
++    ("CIT", "MIL"),
++    ("AGEP", "MIG"),
++    ("MAR", "MIG"),
++    ("NATIVITY", "MIG"),
++    ("AGEP", "FER"),
++    ("SEX", "FER"),
++    ("MAR", "FER"),
++    ("AGEP", "ESR"),
++    ("SEX", "ESR"),
++    ("SCHL", "ESR"),
++    ("DIS", "ESR"),
++    ("MIL", "ESR"),
++    ("FER", "ESR"),
++    ("MAR", "ESR"),
++    ("ESR", "PINCP"),
++    ("SCHL", "PINCP"),
++    ("AGEP", "PINCP"),
++    ("SEX", "PINCP"),
++    ("DIS", "PINCP"),
++    ("MAR", "PINCP"),
++    ("PINCP", "public_coverage"),
++    ("ESR", "public_coverage"),
++    ("DIS", "public_coverage"),
++    ("AGEP", "public_coverage"),
++    ("FER", "public_coverage"),
++    ("CIT", "public_coverage"),
++    ("MIL", "public_coverage"),
++    ("MAR", "public_coverage"),
++    ("ESP", "public_coverage"),
++    ("SEX", "public_coverage"),
++    ("RAC1P", "public_coverage"),
++    ("HISP", "public_coverage"),
++]
++
++# CDC Diabetes (`data/cdc_diabetes.py`): 22 nodes, the usual social-
++# determinants layering. Sex and age are roots; they and each other shape
++# education and income; socioeconomic status shapes access to care and health
++# behaviours; behaviours shape BMI; BMI and behaviours shape blood pressure
++# and cholesterol, which shape heart disease and stroke; general health,
++# days unwell and difficulty walking summarise all of that.
++#
++# The outcome is kept a sink, as in every other graph here, because the task
++# is predicting it. Clinically some arrows also run the other way (diabetes
++# causes heart disease and poor self-rated health); those are drawn as
++# predictors of the outcome, which is a modelling choice and not a claim.
++# Direct `Sex`/`Income`/`Education` -> outcome edges are the residual effect.
++CDC_DIABETES_DAG: List[Edge] = [
++    ("Age", "Education"),
++    ("Sex", "Education"),
++    ("Education", "Income"),
++    ("Age", "Income"),
++    ("Sex", "Income"),
++    ("Income", "AnyHealthcare"),
++    ("Education", "AnyHealthcare"),
++    ("Age", "AnyHealthcare"),
++    ("Income", "NoDocbcCost"),
++    ("AnyHealthcare", "NoDocbcCost"),
++    ("AnyHealthcare", "CholCheck"),
++    ("NoDocbcCost", "CholCheck"),
++    ("Age", "CholCheck"),
++    ("Sex", "Smoker"),
++    ("Age", "Smoker"),
++    ("Education", "Smoker"),
++    ("Income", "Smoker"),
++    ("Sex", "PhysActivity"),
++    ("Age", "PhysActivity"),
++    ("Education", "PhysActivity"),
++    ("Income", "PhysActivity"),
++    ("Sex", "Fruits"),
++    ("Education", "Fruits"),
++    ("Income", "Fruits"),
++    ("Sex", "Veggies"),
++    ("Education", "Veggies"),
++    ("Income", "Veggies"),
++    ("Sex", "HvyAlcoholConsump"),
++    ("Age", "HvyAlcoholConsump"),
++    ("Income", "HvyAlcoholConsump"),
++    ("PhysActivity", "BMI"),
++    ("Fruits", "BMI"),
++    ("Veggies", "BMI"),
++    ("Age", "BMI"),
++    ("Sex", "BMI"),
++    ("Income", "BMI"),
++    ("Education", "BMI"),
++    ("BMI", "HighBP"),
++    ("Age", "HighBP"),
++    ("Sex", "HighBP"),
++    ("Smoker", "HighBP"),
++    ("HvyAlcoholConsump", "HighBP"),
++    ("PhysActivity", "HighBP"),
++    ("BMI", "HighChol"),
++    ("Age", "HighChol"),
++    ("Sex", "HighChol"),
++    ("CholCheck", "HighChol"),
++    ("HighBP", "HeartDiseaseorAttack"),
++    ("HighChol", "HeartDiseaseorAttack"),
++    ("Smoker", "HeartDiseaseorAttack"),
++    ("Age", "HeartDiseaseorAttack"),
++    ("Sex", "HeartDiseaseorAttack"),
++    ("BMI", "HeartDiseaseorAttack"),
++    ("HighBP", "Stroke"),
++    ("HighChol", "Stroke"),
++    ("Smoker", "Stroke"),
++    ("Age", "Stroke"),
++    ("HeartDiseaseorAttack", "Stroke"),
++    ("Age", "PhysHlth"),
++    ("BMI", "PhysHlth"),
++    ("HeartDiseaseorAttack", "PhysHlth"),
++    ("Stroke", "PhysHlth"),
++    ("Income", "MentHlth"),
++    ("Sex", "MentHlth"),
++    ("PhysHlth", "MentHlth"),
++    ("Age", "DiffWalk"),
++    ("BMI", "DiffWalk"),
++    ("Stroke", "DiffWalk"),
++    ("PhysHlth", "DiffWalk"),
++    ("BMI", "GenHlth"),
++    ("HighBP", "GenHlth"),
++    ("HeartDiseaseorAttack", "GenHlth"),
++    ("Stroke", "GenHlth"),
++    ("PhysActivity", "GenHlth"),
++    ("Income", "GenHlth"),
++    ("Age", "GenHlth"),
++    ("PhysHlth", "GenHlth"),
++    ("MentHlth", "GenHlth"),
++    ("BMI", "Diabetes_binary"),
++    ("HighBP", "Diabetes_binary"),
++    ("HighChol", "Diabetes_binary"),
++    ("Age", "Diabetes_binary"),
++    ("PhysActivity", "Diabetes_binary"),
++    ("HeartDiseaseorAttack", "Diabetes_binary"),
++    ("Smoker", "Diabetes_binary"),
++    ("HvyAlcoholConsump", "Diabetes_binary"),
++    ("AnyHealthcare", "Diabetes_binary"),
++    ("CholCheck", "Diabetes_binary"),
++    ("GenHlth", "Diabetes_binary"),
++    ("DiffWalk", "Diabetes_binary"),
++    ("Sex", "Diabetes_binary"),
++    ("Income", "Diabetes_binary"),
++    ("Education", "Diabetes_binary"),
++]
++
+ CAUSAL_GRAPHS: Dict[str, List[Edge]] = {
+     "adult": ADULT_DAG,
+     "compas": COMPAS_DAG,
+     "snake": SNAKE_DAG,
+     "sbo": SBO_DAG,
++    "acsincome_ca": ACSINCOME_DAG,
++    "acsincome_tx": ACSINCOME_DAG,
++    "acspubcov_ca": ACSPUBCOV_DAG,
++    "acspubcov_tx": ACSPUBCOV_DAG,
++    "cdc_diabetes": CDC_DIABETES_DAG,
+ }
+ 
+ 
+diff --git a/src/causal_fairness_sdg/data/datasets.py b/src/causal_fairness_sdg/data/datasets.py
+index 97744e7..06a4e62 100644
+--- a/src/causal_fairness_sdg/data/datasets.py
++++ b/src/causal_fairness_sdg/data/datasets.py
+@@ -10,14 +10,20 @@ from __future__ import annotations
+ import os
+ import urllib.request
+ from pathlib import Path
+-from typing import Callable, Dict, Tuple
++from typing import Callable, Dict
+ 
+ import pandas as pd
+ 
+ from ..fairness.base import AttributeRoles
+-
+-RAW_DIR = Path(__file__).resolve().parents[3] / "data" / "raw"
+-RAW_DIR.mkdir(parents=True, exist_ok=True)
++from ._encoding import (
++    RAW_DIR,
++    LoadedDataset,
++    _discretize,
++    _recode,
++    _subsample,
++)
++from .acs import ACS_DATASETS
++from .cdc_diabetes import CDC_DATASETS
+ 
+ ADULT_URL = "https://archive.ics.uci.edu/ml/machine-learning-databases/adult/adult.data"
+ COMPAS_URL = (
+@@ -31,8 +37,6 @@ ADULT_COLUMNS = [
+     "capital-gain", "capital-loss", "hours-per-week", "native-country", "income",
+ ]
+ 
+-LoadedDataset = Tuple[pd.DataFrame, Dict[str, int], AttributeRoles]
+-
+ 
+ def _download(url: str, cache_path: Path) -> Path:
+     if not cache_path.exists():
+@@ -40,14 +44,6 @@ def _download(url: str, cache_path: Path) -> Path:
+     return cache_path
+ 
+ 
+-def _discretize(series: pd.Series, bins: int = 4) -> pd.Series:
+-    # rank(method="first") breaks ties so qcut can always produce `bins`
+-    # equal-sized buckets even for heavily-zero-inflated columns like
+-    # capital-gain/capital-loss.
+-    ranked = series.rank(method="first")
+-    return pd.qcut(ranked, q=bins, labels=False, duplicates="drop").astype(int)
+-
+-
+ def load_adult() -> LoadedDataset:
+     """Adult / Census Income (UCI, 14 attributes after dropping the `fnlwgt`
+     sampling weight -- not a real attribute). Roles match PreFair Table 1."""
+@@ -123,39 +119,6 @@ SBO_PATH = Path(
+     )
+ )
+ 
+-#: Rows drawn from the big tables. Adult is ~45k after dropping NAs, so this
+-#: keeps every dataset within the same order of magnitude -- without it SNAKE
+-#: (201k) and SBO (161k) would make the GAN methods 4x slower than the rest of
+-#: the grid and quietly turn "which method is better" into "which method got
+-#: more data". Seeded, so the subsample is identical across every run.
+-BIG_TABLE_ROWS = 50_000
+-BIG_TABLE_SEED = 20260803
+-
+-
+-def _subsample(df: pd.DataFrame, n: int = BIG_TABLE_ROWS) -> pd.DataFrame:
+-    if len(df) <= n:
+-        return df.reset_index(drop=True)
+-    return df.sample(n=n, random_state=BIG_TABLE_SEED).reset_index(drop=True)
+-
+-
+-def _recode(df: pd.DataFrame) -> pd.DataFrame:
+-    """Force every column onto contiguous codes 0..k-1.
+-
+-    Not cosmetic. The declared domain is `nunique`, and both the DP
+-    synthesizers and DECAF's output heads treat a column's domain as the range
+-    of values it may take -- so a column carrying its source codes (SBO's
+-    `SECTOR` runs 11..99 over 20 real values) declares a domain of 100 and
+-    spends privacy budget, and generator capacity, on 80 categories that can
+-    never occur. Adult's `education-num` has exactly this bug today; it is
+-    left alone there only because every published number in the report was
+-    produced under it, and silently re-encoding would invalidate the
+-    comparison rather than fix it.
+-    """
+-    for col in df.columns:
+-        df[col] = df[col].astype("category").cat.codes.astype(int)
+-    return df
+-
+-
+ def load_snake() -> LoadedDataset:
+     """SNAKE (Current Population Survey extract), 15 attributes.
+ 
+@@ -177,7 +140,8 @@ def load_snake() -> LoadedDataset:
+     df = pd.read_parquet(SNAKE_PATH)
+ 
+     # 12 = "$75,000 - $99,999" in the meta.json ordering; >= that is the
+-    # top three brackets, giving a ~30% positive rate (Adult's is ~25%).
++    # top three brackets, giving a 58% positive rate (measured; family income
++    # runs well above Adult's individual earnings, where it is ~25%).
+     order = list(df["faminc"].cat.categories) if hasattr(df["faminc"], "cat") else None
+     codes = df["faminc"].cat.codes if order else df["faminc"].astype("category").cat.codes
+     df = df.drop(columns=["faminc"])
+@@ -282,4 +246,6 @@ DATASETS: Dict[str, Callable[[], LoadedDataset]] = {
+     "compas": load_compas,
+     "snake": load_snake,
+     "sbo": load_sbo,
++    **ACS_DATASETS,
++    **CDC_DATASETS,
+ }
+diff --git a/src/causal_fairness_sdg/eval/utility.py b/src/causal_fairness_sdg/eval/utility.py
+index 93c83f4..f8b0454 100644
+--- a/src/causal_fairness_sdg/eval/utility.py
++++ b/src/causal_fairness_sdg/eval/utility.py
+@@ -11,9 +11,12 @@ from typing import Dict, List
+ 
+ import numpy as np
+ import pandas as pd
++from scipy.spatial.distance import cdist
+ from scipy.stats import chi2_contingency
++from scipy.special import rel_entr
+ from sklearn.ensemble import RandomForestClassifier
+ from sklearn.linear_model import LogisticRegression
++from sklearn.metrics import f1_score, roc_auc_score
+ from sklearn.neural_network import MLPClassifier
+ 
+ 
+@@ -46,6 +49,103 @@ def two_way_tvd(real: pd.DataFrame, synth: pd.DataFrame) -> float:
+     return float(np.mean([_marginal_tvd(real, synth, list(p)) for p in pairs]))
+ 
+ 
++def _aligned_marginals(real: pd.DataFrame, synth: pd.DataFrame, col: str):
++    """The two 1-way distributions over `col`, on a shared support."""
++    p = real[col].value_counts(normalize=True)
++    q = synth[col].value_counts(normalize=True)
++    idx = p.index.union(q.index)
++    return p.reindex(idx, fill_value=0.0).to_numpy(), q.reindex(idx, fill_value=0.0).to_numpy()
++
++
++def mean_jsd(real: pd.DataFrame, synth: pd.DataFrame) -> float:
++    """Mean Jensen-Shannon divergence (base 2, so in [0, 1]) between the 1-way
++    marginals. Unlike TVD it is finite and smooth when a category the real
++    table has is missing from the release, which is the failure mode a
++    collapsed generator shows."""
++    cols = _shared_columns(real, synth)
++    if not cols:
++        return 0.0
++    out = []
++    for c in cols:
++        p, q = _aligned_marginals(real, synth, c)
++        m = 0.5 * (p + q)
++        jsd = 0.5 * (rel_entr(p, m).sum() + rel_entr(q, m).sum()) / np.log(2.0)
++        out.append(float(np.clip(jsd, 0.0, 1.0)))
++    return float(np.mean(out))
++
++
++def mean_wasserstein(real: pd.DataFrame, synth: pd.DataFrame) -> float:
++    """Mean 1-D Wasserstein distance between the 1-way marginals over the
++    integer codes, each normalized by that column's code range so columns with
++    41 categories (Adult's `native-country`) do not swamp binary ones. Reads
++    the codes as ordered, which is exact for the binned columns (`age`,
++    `hours-per-week`, `priors_count`) and a proxy for the nominal ones."""
++    cols = _shared_columns(real, synth)
++    if not cols:
++        return 0.0
++    out = []
++    for c in cols:
++        p, q = _aligned_marginals(real, synth, c)
++        support = real[c].value_counts(normalize=True).index.union(
++            synth[c].value_counts(normalize=True).index
++        ).to_numpy(dtype=float)
++        order = np.argsort(support)
++        width = support.max() - support.min()
++        if width <= 0:
++            out.append(0.0)
++            continue
++        # W1 between discrete distributions on a line = integral of the
++        # absolute CDF difference, evaluated on the sorted support.
++        gaps = np.diff(support[order])
++        cdf_diff = np.abs(np.cumsum(p[order] - q[order])[:-1])
++        out.append(float((cdf_diff * gaps).sum() / width))
++    return float(np.mean(out))
++
++
++def nearest_neighbour_privacy(
++    real_train: pd.DataFrame,
++    real_holdout: pd.DataFrame,
++    synth: pd.DataFrame,
++    n_sample: int = 2000,
++    seed: int = 0,
++) -> Dict[str, float]:
++    """A distance-to-closest-record privacy check. Every column here is a
++    discrete code, so 'distance' is the Hamming distance (fraction of columns
++    that differ).
++
++    `dcr_ratio` is the median nearest-neighbour distance from a synthetic row
++    to the *training* table divided by the same quantity to a *held-out* real
++    table. A generator that memorized its training rows sits closer to them
++    than to fresh real people and scores below 1; a value at or above 1 means
++    the release is no more revealing of the people who were in the training
++    data than of people who were not. `exact_match_rate` is the share of
++    synthetic rows that reproduce a training row verbatim."""
++    cols = _shared_columns(real_train, synth)
++    rng = np.random.default_rng(seed)
++
++    def _sub(df, n):
++        if len(df) <= n:
++            return df[cols].to_numpy()
++        return df[cols].to_numpy()[rng.choice(len(df), n, replace=False)]
++
++    s = _sub(synth, n_sample)
++    if len(s) == 0 or not cols:
++        return {"dcr_ratio": float("nan"), "exact_match_rate": float("nan")}
++    # Mean rather than median: on a table of 14 discrete columns a Hamming
++    # distance can only take the values k/14, so a median lands on one of them
++    # and the ratio of two medians moves in visible jumps.
++    d_train = cdist(s, _sub(real_train, 5 * n_sample), metric="hamming").min(axis=1)
++    d_holdout = cdist(s, _sub(real_holdout, 5 * n_sample), metric="hamming").min(axis=1)
++    mean_holdout = float(d_holdout.mean())
++    ratio = float(d_train.mean() / mean_holdout) if mean_holdout > 0 else float("nan")
++    real_rows = set(map(tuple, real_train[cols].to_numpy()))
++    matches = np.fromiter(
++        (tuple(row) in real_rows for row in synth[cols].to_numpy()), dtype=bool,
++        count=len(synth),
++    )
++    return {"dcr_ratio": ratio, "exact_match_rate": float(matches.mean())}
++
++
+ def _cramers_v(df: pd.DataFrame, col_a: str, col_b: str) -> float:
+     """Bias-corrected Cramer's V (Bergsma 2013), matching PreFair's metric."""
+     confusion = pd.crosstab(df[col_a], df[col_b])
+@@ -101,6 +201,42 @@ def fit_classifier(train_data: pd.DataFrame, outcome: str, classifier: str = "ml
+     return model, feature_cols
+ 
+ 
++def downstream_scores(
++    train_data: pd.DataFrame,
++    eval_data: pd.DataFrame,
++    outcome: str,
++    classifier: str = "mlp",
++) -> Dict[str, float]:
++    """Train `classifier` on `train_data` (typically synthetic) and score it on
++    `eval_data` (typically real held-out data).
++
++    Accuracy alone is a poor read on a table as imbalanced as Adult, where the
++    majority class is already 75% and the whole learnable range is 7 points
++    wide. AUC (chance = 0.5) and macro-F1 (a classifier that always answers
++    with the majority class = 0.41 on a binary outcome) both keep a floor that
++    a signal-free release actually falls to, so they separate generators that
++    accuracy compresses together."""
++    model, feature_cols = fit_classifier(train_data, outcome, classifier)
++    y_true = eval_data[outcome].to_numpy()
++    preds = model.predict(eval_data[feature_cols])
++    scores = {
++        "accuracy": float((preds == y_true).mean()),
++        "f1_macro": float(f1_score(y_true, preds, average="macro")),
++    }
++    # AUC needs a score, and needs both classes present in the evaluation set;
++    # a generator whose release has only one outcome class cannot be ranked.
++    try:
++        proba = model.predict_proba(eval_data[feature_cols])
++        classes = list(model.classes_)
++        if len(classes) == 2 and len(np.unique(y_true)) == 2:
++            scores["auc"] = float(roc_auc_score(y_true, proba[:, classes.index(1)]))
++        else:
++            scores["auc"] = float("nan")
++    except (AttributeError, ValueError, IndexError):
++        scores["auc"] = float("nan")
++    return scores
++
++
+ def downstream_accuracy(
+     train_data: pd.DataFrame,
+     eval_data: pd.DataFrame,
+@@ -109,9 +245,7 @@ def downstream_accuracy(
+ ) -> float:
+     """Train `classifier` on `train_data` (typically synthetic), evaluate
+     accuracy on `eval_data` (typically real held-out data)."""
+-    model, feature_cols = fit_classifier(train_data, outcome, classifier)
+-    preds = model.predict(eval_data[feature_cols])
+-    return float((preds == eval_data[outcome].to_numpy()).mean())
++    return downstream_scores(train_data, eval_data, outcome, classifier)["accuracy"]
+ 
+ 
+ def compute_utility_metrics(
+@@ -119,20 +253,29 @@ def compute_utility_metrics(
+     synth: pd.DataFrame,
+     outcome: str,
+     include_downstream: bool = True,
++    real_train: pd.DataFrame = None,
+ ) -> Dict[str, float]:
+     """Marginal-fidelity metrics plus (optionally) train-on-synthetic /
+-    test-on-real accuracy for each classifier. Set `include_downstream=False`
++    test-on-real scores for each classifier. Set `include_downstream=False`
+     when the synthetic outcome column is degenerate (a single class), where no
+     classifier can be fitted -- the fidelity metrics are still meaningful and
+-    worth recording."""
++    worth recording. Pass `real_train` (the table the generator was fit on,
++    where `real` is the held-out half) to also get the nearest-neighbour
++    privacy pair."""
+     metrics = {
+         "tvd_1way": one_way_tvd(real, synth),
+         "tvd_2way": two_way_tvd(real, synth),
++        "jsd_1way": mean_jsd(real, synth),
++        "wasserstein_1way": mean_wasserstein(real, synth),
+         "avg_correlation_diff": average_correlation_difference(real, synth),
+     }
++    if real_train is not None:
++        metrics.update(nearest_neighbour_privacy(real_train, real, synth))
+     if include_downstream:
+         for clf in _CLASSIFIERS:
+-            metrics[f"downstream_accuracy_{clf}"] = downstream_accuracy(
++            for name, value in downstream_scores(
+                 synth, real, outcome, classifier=clf
+-            )
++            ).items():
++                key = "accuracy" if name == "accuracy" else name
++                metrics[f"downstream_{key}_{clf}"] = value
+     return metrics
+diff --git a/src/causal_fairness_sdg/experiments/runner.py b/src/causal_fairness_sdg/experiments/runner.py
+index d83a70e..ba17cc9 100644
+--- a/src/causal_fairness_sdg/experiments/runner.py
++++ b/src/causal_fairness_sdg/experiments/runner.py
+@@ -10,6 +10,7 @@ from __future__ import annotations
+ 
+ import sqlite3
+ import time
++from pathlib import Path
+ from dataclasses import dataclass, field
+ from typing import Any, Dict, List, Optional, Sequence
+ 
+@@ -87,6 +88,11 @@ class RunConfig:
+     #: Label for the protected/admissible role split below, so runs sharing a
+     #: split are groupable in `experiments.db` without re-parsing JSON columns.
+     role_config: str = "default"
++    #: Where to write this run's synthetic table, as
++    #: `<synth_dir>/run_<run_id>.parquet`. Left None the release is scored and
++    #: discarded, which is what the first sweeps did -- and why adding a
++    #: fidelity metric afterwards meant regenerating everything. Set it.
++    synth_dir: Optional[str] = None
+     #: Optional overrides of the dataset's built-in roles. Any left as None
+     #: falls back to what `data/datasets.py` defines for that dataset.
+     protected: Optional[Sequence[str]] = None
+@@ -190,7 +196,8 @@ def run_single(conn: sqlite3.Connection, config: RunConfig) -> int:
+         metrics: Dict[str, Optional[float]] = {
+             "synth_outcome_n_classes": float(n_outcome_classes),
+             **utility.compute_utility_metrics(
+-                holdout_df, synth, outcome=outcome_attr, include_downstream=not degenerate
++                holdout_df, synth, outcome=outcome_attr,
++                include_downstream=not degenerate, real_train=train_df,
+             ),
+         }
+         # Method-specific diagnostics -- currently the DP-SGD noise multiplier,
+@@ -239,6 +246,11 @@ def run_single(conn: sqlite3.Connection, config: RunConfig) -> int:
+                     {f"{prefix}{k.replace('_bin_', '')}": v for k, v in raw.items()}
+                 )
+ 
++        if config.synth_dir:
++            out_dir = Path(config.synth_dir)
++            out_dir.mkdir(parents=True, exist_ok=True)
++            synth.to_parquet(out_dir / f"run_{run_id}.parquet", index=False)
++
+         db.log_metrics(conn, run_id, metrics)
+         db.log_edges(conn, run_id, result.graph_edges)
+         db.update_run_status(
+diff --git a/src/causal_fairness_sdg/sdg/base.py b/src/causal_fairness_sdg/sdg/base.py
+index 47c3640..aca5ca4 100644
+--- a/src/causal_fairness_sdg/sdg/base.py
++++ b/src/causal_fairness_sdg/sdg/base.py
+@@ -8,6 +8,23 @@ import pandas as pd
+ 
+ from ..fairness.base import AttributeRoles, FairnessMechanism
+ 
++#: Datasets whose torch-backbone training settings have not been tuned. Each
++#: trainer runs them on its SNAKE settings (SNAKE being the same kind of wide,
++#: mixed-cardinality table) until an epoch sweep says otherwise. To retire a
++#: name from this list, give it its own entry in every `settings` table in
++#: `decaf_variants.py` and in `run_experiments.DECAF_SETTINGS`.
++UNTUNED_DATASETS = (
++    "acsincome_ca", "acsincome_tx", "acspubcov_ca", "acspubcov_tx", "cdc_diabetes",
++)
++UNTUNED_SETTINGS_SOURCE = "snake"
++
++
++def borrow_untuned_settings(settings: Dict[str, Dict[str, Any]]) -> None:
++    """Fill `settings` for every untuned dataset that has no entry of its own."""
++    if UNTUNED_SETTINGS_SOURCE in settings:
++        for name in UNTUNED_DATASETS:
++            settings.setdefault(name, dict(settings[UNTUNED_SETTINGS_SOURCE]))
++
+ 
+ @dataclass
+ class SDGResult:
+diff --git a/src/causal_fairness_sdg/sdg/decaf_variants.py b/src/causal_fairness_sdg/sdg/decaf_variants.py
+index 63712a3..422974c 100644
+--- a/src/causal_fairness_sdg/sdg/decaf_variants.py
++++ b/src/causal_fairness_sdg/sdg/decaf_variants.py
+@@ -39,7 +39,7 @@ import pandas as pd
+ 
+ from ..data.causal_graphs import CAUSAL_GRAPHS, as_digraph
+ from ..fairness.base import AttributeRoles, FairnessMechanism
+-from .base import SDGMethod, SDGResult
++from .base import SDGMethod, SDGResult, borrow_untuned_settings
+ 
+ try:
+     from ._decaf_ctgan import ColumnBlocks, CTGANCausalTrainer
+@@ -502,3 +502,10 @@ class DECAFDPDiffusionMethod(DECAFDiffusionMethod):
+         "snake": {"max_epochs": 100, "batch_size": 256, "timesteps": 50},
+         "sbo": {"max_epochs": 100, "batch_size": 256, "timesteps": 50},
+     }
++
++
++for _variant in (
++    DECAFDPGANMethod, DECAFCTGANMethod, DECAFDPCTGANMethod,
++    DECAFDiffusionMethod, DECAFDPDiffusionMethod,
++):
++    borrow_untuned_settings(_variant.settings)
