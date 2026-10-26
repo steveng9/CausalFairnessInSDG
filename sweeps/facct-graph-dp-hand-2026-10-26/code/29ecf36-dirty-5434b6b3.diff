@@ -1,0 +1,321 @@
+diff --git a/scripts/discover_graphs.py b/scripts/discover_graphs.py
+index 1c8209a..43efc92 100644
+--- a/scripts/discover_graphs.py
++++ b/scripts/discover_graphs.py
+@@ -85,8 +85,10 @@ def knowledge_text(roots: Sequence[str], middle: Sequence[str], outcome: str) ->
+     )
+ 
+ 
+-def run_fges(train, knowledge: str, workdir: Path, cpus: str) -> Tuple[List[Edge], List[Edge], str]:
+-    """Returns (directed edges, undirected edges, raw Tetrad output)."""
++def run_fges(train, knowledge: str, workdir: Path, cpus: str,
++             ess: float = 10.0) -> Tuple[List[Edge], List[Edge], str]:
++    """Returns (directed edges, undirected edges, raw Tetrad output). `ess` is
++    BDeu's prior equivalent sample size; larger values give denser graphs."""
+     data_path = workdir / "train.tsv"
+     know_path = workdir / "knowledge.txt"
+     train.to_csv(data_path, sep="\t", index=False)
+@@ -103,6 +105,8 @@ def run_fges(train, knowledge: str, workdir: Path, cpus: str) -> Tuple[List[Edge
+         "--out", str(workdir),
+         "--prefix", "fges",
+     ]
++    if ess != 10.0:  # Tetrad's default; left off the command line so the default runs are unchanged
++        cmd += ["--priorEquivalentSampleSize", str(ess)]
+     proc = subprocess.run(cmd, capture_output=True, text=True, cwd=workdir)
+     out_file = workdir / "fges.txt"
+     if proc.returncode != 0 or not out_file.exists():
+@@ -180,11 +184,16 @@ def consistent_extension(
+     return result
+ 
+ 
+-def v_structures(nodes: Sequence[str], edges: Sequence[Edge]) -> Set[Tuple[str, str, str]]:
++def v_structures(
++    nodes: Sequence[str], edges: Sequence[Edge], also_adjacent: Sequence[Edge] = ()
++) -> Set[Tuple[str, str, str]]:
++    """Colliders a -> c <- b with a, b non-adjacent. `also_adjacent` are
++    undirected edges: they make their ends adjacent without adding a parent."""
+     parents: Dict[str, Set[str]] = {n: set() for n in nodes}
+     adj: Dict[str, Set[str]] = {n: set() for n in nodes}
+     for a, b in edges:
+         parents[b].add(a)
++    for a, b in [*edges, *also_adjacent]:
+         adj[a].add(b)
+         adj[b].add(a)
+     return {
+@@ -196,7 +205,7 @@ def v_structures(nodes: Sequence[str], edges: Sequence[Edge]) -> Set[Tuple[str,
+     }
+ 
+ 
+-def discover(dataset: str, seed: int, cpus: str) -> Dict[str, object]:
++def discover(dataset: str, seed: int, cpus: str, ess: float = 10.0) -> Dict[str, object]:
+     data, _domain, roles = DATASETS[dataset]()
+     columns = list(data.columns)
+     outcome = next(iter(roles.outcome))
+@@ -210,7 +219,7 @@ def discover(dataset: str, seed: int, cpus: str) -> Dict[str, object]:
+     started = time.time()
+     with tempfile.TemporaryDirectory(prefix=f"fges-{dataset}-s{seed}-") as tmp:
+         directed, undirected, _raw = run_fges(
+-            train, knowledge_text(roots, middle, outcome), Path(tmp), cpus
++            train, knowledge_text(roots, middle, outcome), Path(tmp), cpus, ess
+         )
+     edges = consistent_extension(columns, directed, undirected)
+ 
+@@ -220,7 +229,7 @@ def discover(dataset: str, seed: int, cpus: str) -> Dict[str, object]:
+     assert nx.is_directed_acyclic_graph(dag), "extension is cyclic"
+     assert len(edges) == len(directed) + len(undirected)
+     # Same equivalence class: no collider created by orienting.
+-    assert v_structures(columns, edges) == v_structures(columns, directed), (
++    assert v_structures(columns, edges) == v_structures(columns, directed, undirected), (
+         "extension changed the v-structures"
+     )
+     assert all(dag.in_degree(r) == 0 for r in roots), "a declared root has a parent"
+@@ -245,12 +254,17 @@ def main() -> None:
+     parser.add_argument("--datasets", nargs="+", default=sorted(DISCOVERY_ROOTS))
+     parser.add_argument("--seeds", nargs="+", type=int, default=list(SEEDS))
+     parser.add_argument("--cpus", default="32-47")
++    parser.add_argument("--ess", type=float, default=10.0,
++                        help="BDeu prior equivalent sample size (Tetrad default 10)")
++    parser.add_argument("--tag", default=None,
++                        help="write graph source 'fges-<tag>' instead of 'fges'")
+     args = parser.parse_args()
++    source = f"fges-{args.tag}" if args.tag else "fges"
+ 
+     jar_sha1 = hashlib.sha1(TETRAD_JAR.read_bytes()).hexdigest()
+     DISCOVERED_GRAPH_DIR.mkdir(parents=True, exist_ok=True)
+     for dataset in args.datasets:
+-        path = DISCOVERED_GRAPH_DIR / f"fges_{dataset}.json"
++        path = DISCOVERED_GRAPH_DIR / f"{source}_{dataset}.json"
+         _data, _domain, roles = DATASETS[dataset]()
+         record = json.loads(path.read_text()) if path.exists() else {"graphs": {}}
+         record.update({
+@@ -259,7 +273,7 @@ def main() -> None:
+             "tetrad_jar_sha1": jar_sha1,
+             "score": "bdeu-score",
+             "parameters": {
+-                "priorEquivalentSampleSize": 10.0, "structurePrior": 1.0,
++                "priorEquivalentSampleSize": args.ess, "structurePrior": 1.0,
+                 "maxDegree": 1000, "faithfulnessAssumed": False,
+                 "symmetricFirstStep": False,
+                 "note": "Tetrad defaults for this build, as printed in its output",
+@@ -272,7 +286,7 @@ def main() -> None:
+             "dag_from_cpdag": "Dor-Tarsi consistent extension, last column first",
+         })
+         for seed in args.seeds:
+-            graph = discover(dataset, seed, args.cpus)
++            graph = discover(dataset, seed, args.cpus, args.ess)
+             key = graph.pop("key")
+             record["graphs"][key] = graph
+             path.write_text(json.dumps(record, indent=1) + "\n")
+diff --git a/scripts/run_experiments.py b/scripts/run_experiments.py
+index 38b7997..87bc78c 100644
+--- a/scripts/run_experiments.py
++++ b/scripts/run_experiments.py
+@@ -375,12 +375,14 @@ def _parse_overrides(pairs: Sequence[str]) -> Dict[str, object]:
+ 
+ def filter_only(configs: List[RunConfig], only: Optional[str]) -> List[RunConfig]:
+     """Keep configs whose '<dataset>/<role_config>/<method>/<mechanism>' label
+-    contains `only`."""
++    contains `only`, or any of its '|'-separated alternatives."""
+     if not only:
+         return configs
++    alternatives = only.split("|")
+     return [
+         c for c in configs
+-        if only in f"{c.dataset}/{c.role_config}/{c.sdg_method}/{c.fairness_mechanism}"
++        if any(a in f"{c.dataset}/{c.role_config}/{c.sdg_method}/{c.fairness_mechanism}"
++               for a in alternatives)
+     ]
+ 
+ 
+diff --git a/src/causal_fairness_sdg/data/causal_graphs.py b/src/causal_fairness_sdg/data/causal_graphs.py
+index 15994e0..82db259 100644
+--- a/src/causal_fairness_sdg/data/causal_graphs.py
++++ b/src/causal_fairness_sdg/data/causal_graphs.py
+@@ -27,7 +27,7 @@ import hashlib
+ import json
+ from functools import lru_cache
+ from pathlib import Path
+-from typing import Dict, List, Tuple
++from typing import Dict, List, Optional, Tuple
+ 
+ import networkx as nx
+ import numpy as np
+@@ -636,8 +636,95 @@ def _discovered(source: str, dataset_name: str) -> Dict[str, List[Edge]]:
+     }
+ 
+ 
+-def resolve_graph(dataset_name: str, data: pd.DataFrame, source: str = "hand") -> List[Edge]:
+-    """The edge list a DECAF-style generator should use for `data`."""
++#: Edges whose presence is a value judgment, removed by the "contested"
++#: variant. Each is a link a reasonable graph-drawer might leave out, and
++#: leaving it out decides whether the child counts as a proxy.
++CONTESTED_EDGES: Dict[str, List[Edge]] = {
++    # The household-role codes ("husband", "wife") carry sex.
++    "adult": [("sex", "relationship")],
++    # Occupational segregation: is the occupation mix a channel of the gap?
++    "acsincome_ca": [("SEX", "OCCP")],
++    "acsincome_tx": [("SEX", "OCCP")],
++    "snake": [("female", "mocc10")],
++    # Policing: does race shape the criminal record itself?
++    "compas": [("race", "priors_count"), ("race", "juv_fel_count"), ("race", "juv_misd_count")],
++    # Residential segregation: the tract variables are the redlining channel.
++    "hmda_ca": [(a, t) for a in ("race", "ethnicity") for t in ("tract_minority", "tract_income")],
++    "hmda_tx": [(a, t) for a in ("race", "ethnicity") for t in ("tract_minority", "tract_income")],
++    # Industry mix: do the owner's sex and race steer the firm's sector?
++    "sbo": [("SEX1", "SECTOR"), ("RACE1", "SECTOR"), ("ETH1", "SECTOR")],
++}
++
++
++def perturb_graph(
++    edges: List[Edge], variant: str, dataset_name: str, columns: List[str], roles, seed: Optional[int]
++) -> List[Edge]:
++    """A deliberately different graph over the same data, for testing how much
++    a fairness cut's meaning depends on the graph it cuts. `roles` is the run's
++    `AttributeRoles` (only `protected` and `outcome` are read).
++
++      nodirect     drop every protected -> outcome edge: the drawer believes
++                   there is no direct effect (FTU then has nothing to cut).
++      noproxy<N>   drop N% of the edges from a protected attribute into a
++                   non-protected, non-outcome child, chosen at random by
++                   (dataset, seed) and nested across N; the direct edges stay.
++      contested    drop `CONTESTED_EDGES[dataset_name]`.
++      over         add protected -> every other non-outcome column, and every
++                   column -> outcome, wherever that keeps the graph acyclic.
++
++    None of these reads the data, so a DP generator's guarantee is unaffected.
++    """
++    protected, outcome = set(roles.protected), set(roles.outcome)
++    if variant == "nodirect":
++        return [e for e in edges if not (e[0] in protected and e[1] in outcome)]
++    if variant.startswith("noproxy"):
++        share = int(variant[len("noproxy"):]) / 100
++        proxies = sorted(e for e in edges if e[0] in protected and e[1] not in protected | outcome)
++        salt = int(hashlib.sha1(dataset_name.encode()).hexdigest()[:8], 16)
++        order = np.random.default_rng([0 if seed is None else seed, salt]).permutation(len(proxies))
++        drop = {proxies[i] for i in order[: round(share * len(proxies))]}
++        return [e for e in edges if e not in drop]
++    if variant == "contested":
++        if dataset_name not in CONTESTED_EDGES:
++            raise ValueError(f"no contested edges listed for {dataset_name!r}")
++        drop = set(CONTESTED_EDGES[dataset_name])
++        if drop - set(edges):
++            raise ValueError(f"contested edges not in the graph: {sorted(drop - set(edges))}")
++        return [e for e in edges if e not in drop]
++    if variant == "over":
++        dag = nx.DiGraph()
++        dag.add_nodes_from(columns)
++        dag.add_edges_from(edges)
++        for p in sorted(protected & set(columns)):
++            for x in columns:
++                if x not in protected | outcome and x not in nx.ancestors(dag, p):
++                    dag.add_edge(p, x)
++        for o in sorted(outcome & set(columns)):
++            for x in columns:
++                if x != o and x not in nx.descendants(dag, o):
++                    dag.add_edge(x, o)
++        return list(dag.edges)
++    raise ValueError(f"unknown graph variant {variant!r}")
++
++
++def resolve_graph(
++    dataset_name: str, data: pd.DataFrame, source: str = "hand", roles=None, seed: Optional[int] = None
++) -> List[Edge]:
++    """The edge list a DECAF-style generator should use for `data`.
++
++    `source` is a graph source, optionally followed by a variant
++    (`"hand:noproxy50"`; see `perturb_graph`), which needs the run's `roles`
++    and `seed`."""
++    source, _, variant = source.partition(":")
++    edges = _base_graph(dataset_name, data, source)
++    if not variant:
++        return edges
++    if roles is None:
++        raise ValueError(f"graph variant {variant!r} needs the run's attribute roles")
++    return perturb_graph(edges, variant, dataset_name, list(data.columns), roles, seed)
++
++
++def _base_graph(dataset_name: str, data: pd.DataFrame, source: str) -> List[Edge]:
+     if source == "hand":
+         if dataset_name not in CAUSAL_GRAPHS:
+             raise ValueError(
+@@ -645,7 +732,8 @@ def resolve_graph(dataset_name: str, data: pd.DataFrame, source: str = "hand") -
+                 f"available: {sorted(CAUSAL_GRAPHS)}"
+             )
+         return CAUSAL_GRAPHS[dataset_name]
+-    if source not in GRAPH_SOURCES:
++    # "fges-<tag>": FGES run with other parameters (`discover_graphs.py --tag`).
++    if source not in GRAPH_SOURCES and not source.startswith("fges-"):
+         raise ValueError(f"unknown graph source {source!r}; one of {GRAPH_SOURCES}")
+     graphs = _discovered(source, dataset_name)
+     key = table_key(data)
+diff --git a/src/causal_fairness_sdg/sdg/decaf.py b/src/causal_fairness_sdg/sdg/decaf.py
+index e560d3a..256871e 100644
+--- a/src/causal_fairness_sdg/sdg/decaf.py
++++ b/src/causal_fairness_sdg/sdg/decaf.py
+@@ -162,7 +162,7 @@ class DECAFMethod(SDGMethod):
+ 
+         columns = list(data.columns)
+         col_index = {c: i for i, c in enumerate(columns)}
+-        dag = as_digraph(resolve_graph(dataset_name, data, self.graph), columns)
++        dag = as_digraph(resolve_graph(dataset_name, data, self.graph, roles, seed), columns)
+         dag_seed = [[col_index[p], col_index[c]] for p, c in dag.edges]
+ 
+         # Min-max scale onto [0, 1] iff the generator's heads are bounded to
+diff --git a/src/causal_fairness_sdg/sdg/decaf_tabpfn.py b/src/causal_fairness_sdg/sdg/decaf_tabpfn.py
+index 06e1d17..7f9cdf5 100644
+--- a/src/causal_fairness_sdg/sdg/decaf_tabpfn.py
++++ b/src/causal_fairness_sdg/sdg/decaf_tabpfn.py
+@@ -198,7 +198,7 @@ class DECAFTabPFNMethod(_BaseDECAFVariant):
+         dataset_name: Optional[str] = None,
+     ) -> SDGResult:
+         self._require_backend()
+-        columns, col_index, dag, dag_seed = self._dag(data, dataset_name)
++        columns, col_index, dag, dag_seed = self._dag(data, dataset_name, roles, seed)
+         cfg = self._trainer_settings(dataset_name)
+         cards = np.array([domain[c] for c in columns], dtype=np.int64)
+         # Same convention as `_decaf_ctgan.ColumnBlocks.encode`: Adult's
+diff --git a/src/causal_fairness_sdg/sdg/decaf_variants.py b/src/causal_fairness_sdg/sdg/decaf_variants.py
+index db772e9..dfe5d95 100644
+--- a/src/causal_fairness_sdg/sdg/decaf_variants.py
++++ b/src/causal_fairness_sdg/sdg/decaf_variants.py
+@@ -84,11 +84,11 @@ class _BaseDECAFVariant(SDGMethod):
+         cfg.pop(self.graph_setting, None)
+         return cfg
+ 
+-    def _dag(self, data: pd.DataFrame, dataset_name: Optional[str]):
++    def _dag(self, data: pd.DataFrame, dataset_name: Optional[str], roles=None, seed=None):
+         source = self._settings_for(dataset_name).get(self.graph_setting, "hand")
+         columns = list(data.columns)
+         col_index = {c: i for i, c in enumerate(columns)}
+-        dag = as_digraph(resolve_graph(dataset_name, data, source), columns)
++        dag = as_digraph(resolve_graph(dataset_name, data, source, roles, seed), columns)
+         dag_seed = [[col_index[p], col_index[c]] for p, c in dag.edges]
+         return columns, col_index, dag, dag_seed
+ 
+@@ -198,7 +198,7 @@ class DECAFDPGANMethod(_BaseDECAFVariant):
+         dataset_name: Optional[str] = None,
+     ) -> SDGResult:
+         self._require_backend()
+-        columns, col_index, dag, dag_seed = self._dag(data, dataset_name)
++        columns, col_index, dag, dag_seed = self._dag(data, dataset_name, roles, seed)
+         cfg = self._trainer_settings(dataset_name)
+         values = data.to_numpy(dtype="float32")
+ 
+@@ -309,7 +309,7 @@ class DECAFCTGANMethod(_BaseDECAFVariant):
+         dataset_name: Optional[str] = None,
+     ) -> SDGResult:
+         self._require_backend()
+-        columns, col_index, dag, dag_seed = self._dag(data, dataset_name)
++        columns, col_index, dag, dag_seed = self._dag(data, dataset_name, roles, seed)
+         cfg = self._trainer_settings(dataset_name)
+         codes = data.to_numpy()
+         blocks = ColumnBlocks(columns, domain)
+@@ -429,7 +429,7 @@ class DECAFDiffusionMethod(_BaseDECAFVariant):
+         dataset_name: Optional[str] = None,
+     ) -> SDGResult:
+         self._require_backend()
+-        columns, col_index, dag, dag_seed = self._dag(data, dataset_name)
++        columns, col_index, dag, dag_seed = self._dag(data, dataset_name, roles, seed)
+         cfg = self._trainer_settings(dataset_name)
+         codes = data.to_numpy()
+         blocks = ColumnBlocks(columns, domain)
