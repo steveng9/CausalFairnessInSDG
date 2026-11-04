@@ -6,16 +6,30 @@ faithful DECAF baseline for comparison.
 
 ## Citation
 
-If you use this code or build on this work, please cite (author names are withheld
-for anonymous review and will be added on acceptance):
+If you use this code or build on this work, please cite:
 
 ```bibtex
-@misc{anonymous2026portable,
-  title        = {Portable Causal Fairness Across Synthetic Data Generator Families},
-  author       = {Anonymous},
-  year         = {2026},
-  note         = {NeurIPS 2026 AI for Good Workshop (non-archival), under review},
-  howpublished = {\url{https://anonymous.4open.science/r/CausalFairnessInSDG-55EC/}}
+@misc{golob2026parity,
+  title  = {Parity at the Price of Noise: Causal Fairness Cuts Across Synthetic Data Generators},
+  author = {Golob, Steven and Pentyala, Sikha and De Cock, Martine},
+  year   = {2026},
+  note   = {Under review}
+}
+```
+
+An earlier version of this work, on carrying causal fairness cuts across generator families:
+
+```bibtex
+@inproceedings{golob2026portable,
+  title         = {Portable Causal Fairness Across Synthetic Data Generator Families},
+  author        = {Golob, Steven and Pentyala, Sikha and De Cock, Martine},
+  booktitle     = {NeurIPS 2026 Workshop on Trustworthy AI for Good},
+  year          = {2026},
+  note          = {To appear},
+  eprint        = {2609.03180},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.LG},
+  url           = {https://arxiv.org/abs/2609.03180v1}
 }
 ```
 
