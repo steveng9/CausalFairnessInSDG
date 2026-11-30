@@ -83,3 +83,16 @@ baselines/output/
 baselines/logs/
 baselines/facct_data/
 baselines/facct_output/
+
+# Paper drafts and internal notes are kept out of the public repository.
+/FAccT_manuscript/
+/notes/
+/initial_ideas.txt
+/chat_gpt_*.md
+/report/RESULTS-FINAL-*.md
+/neurips_workshops_manuscript/*
+!/neurips_workshops_manuscript/make_figs.py
+!/neurips_workshops_manuscript/make_figs_v2.py
+!/neurips_workshops_manuscript/figs/
+/neurips_workshops_manuscript/figs/*
+!/neurips_workshops_manuscript/figs/graphs/

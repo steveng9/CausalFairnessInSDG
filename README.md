@@ -67,7 +67,7 @@ work. What it does:
 - Modifies the **graph-selection step**, not a post-hoc trained model: unfair edges are
   excluded from candidacy before the (private) MST is built, rather than being cut out
   of an already-built graph. This is the "budget isn't wasted measuring edges that get
-  thrown away" benefit from the original notes in `initial_ideas.txt` — PreFair already
+  thrown away" benefit — PreFair already
   captures this specific insight for MST.
 - Provides two algorithms: an exponential-time optimal `Exponential-PreFair` and a
   linear-time `Greedy-PreFair` (which restricts outcome-attribute neighbors to
@@ -95,9 +95,9 @@ work. What it does:
    fixed or sampled value rather than blank independence) — untried in the marginal-SDG
    setting.
 4. **No exploration of whether fairness constraints reduce DP noise.** The
-   `initial_ideas.txt` hypothesis — that removing a dependency pre-emptively might mean
+   hypothesis that removing a dependency pre-emptively might mean
    that edge/marginal doesn't need to be privately measured at all, freeing up privacy
-   budget — is adjacent to PreFair's budget-reallocation benefit but not directly
+   budget is adjacent to PreFair's budget-reallocation benefit but not directly
    tested as a "spend less noise because you removed the edge" effect.
 
 A search of work from the last 3 years (below) turned up nothing that fills gaps 1–3.
@@ -129,8 +129,7 @@ A search of work from the last 3 years (below) turned up nothing that fills gaps
 
 ### Diffusion backbones (search conducted 2026-08-12)
 
-Relevant to the `decaf_diffusion`/`decaf_dpdiffusion` backbone work (see
-`notes/2026-08-12-decaf-diffusion-backbone.md`): does anyone already put a DECAF-style
+Relevant to the `decaf_diffusion`/`decaf_dpdiffusion` backbone work: does anyone already put a DECAF-style
 causal generator, or its edge-removal fairness mechanism, on a diffusion backbone?
 
 - **CausalDiffTab** (arXiv 2506.14206, June 2025) — mixed-type tabular diffusion
@@ -274,11 +273,10 @@ datasets, methods or seeds to `sweeps/<batch>/sweep.json` and `run` again.
 
 Core SDG methods (MST, PrivBayes, AIM, PrivSyn, DECAF) and all four fairness mechanisms
 (FTU/DP/CF/DF) are implemented and tested on Adult and COMPAS; `scripts/run_smoke_test.py`
-runs the full grid end-to-end. See `initial_ideas.txt` for the original brainstorm this
-project grew from. Beyond the original GAN backbone, DECAF now also has DP-GAN and CTGAN
-backbones (`notes/2026-07-30-decaf-gan-backbones.md`) and a diffusion backbone is in
-progress (`notes/2026-08-12-decaf-diffusion-backbone.md`), so the DECAF side of the grid
+runs the full grid end-to-end.  Beyond the original GAN backbone, DECAF now also has DP-GAN and CTGAN
+backbones and a diffusion backbone is in
+progress, so the DECAF side of the grid
 is becoming a backbone sweep (GAN / DP-GAN / CTGAN / diffusion / DP-diffusion) in its own
 right, in addition to the graphical-method side (MST/PrivBayes/AIM/PrivSyn). Not yet done:
 PrivTree, final dataset/metric/settings decisions for the paper's actual experiments, and
-the DP-budget-savings research question from the original notes.
+the DP-budget-savings research question.
