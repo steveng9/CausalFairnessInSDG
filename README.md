@@ -10,10 +10,14 @@ If you use this code or build on this work, please cite:
 
 ```bibtex
 @misc{golob2026fairness,
-  title  = {Fairness Labels on Synthetic Tables: The Causal Graph Sets the Price of Parity},
-  author = {Golob, Steven and Pentyala, Sikha and De Cock, Martine},
-  year   = {2026},
-  note   = {Under review}
+  title         = {Fairness Labels on Synthetic Tables: The Causal Graph Sets the Price of Parity},
+  author        = {Golob, Steven and Pentyala, Sikha and De Cock, Martine},
+  year          = {2026},
+  note          = {Under review},
+  eprint        = {2612.00911},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.LG},
+  url           = {https://arxiv.org/pdf/2612.00911}
 }
 ```
 
